@@ -1,7 +1,7 @@
 import { experimental_Icon as Icon, experimental_SourceCode as SourceCode } from "@get-bb/plugin-sdk/app"
 import { useId, useState } from "react"
 import type { Detail } from "../contract"
-import { Indicator } from "./Parts"
+import { Indicator, Notice } from "./Parts"
 import { focus, glyph, text } from "./text"
 
 type Json = string | number | boolean | null | Json[] | { [key: string]: Json }
@@ -50,10 +50,10 @@ export function JsonInput({ value, sample, schema, error, disabled, onChange }: 
 }
 
 export function FileList({ detail }: { detail: Detail }) {
-  const files = [...detail.files].reverse()
+  const files = [...detail.files].sort((a, b) => Number(b.name === detail.name) - Number(a.name === detail.name))
   return <section className="min-w-0">
     <h3 className="mb-2 flex flex-wrap items-baseline justify-between gap-1">
-      <span className="font-medium">{text("Project files", "Файлы проекта")}</span>
+      <span className="font-medium">{text("Workflow files", "Файлы сценария")}</span>
       <code className="text-xs text-muted-foreground">.bb/workflows/</code>
     </h3>
     <div className="divide-y divide-border overflow-hidden rounded-lg border border-border">
@@ -66,7 +66,8 @@ function Preview({ file, child }: { file: Detail["files"][number]; child: boolea
   const [expanded, setExpanded] = useState(false)
   const [project, setProject] = useState(false)
   const path = file.name + ".js"
-  const canCompare = file.state === "changed" && file.existing !== null
+  const canCompare = file.source !== null && file.existing !== null && file.source !== file.existing
+  const content = (canCompare && project ? file.existing : file.source) ?? file.existing
   return <div>
     <button type="button" onClick={() => setExpanded(!expanded)} aria-expanded={expanded}
       title={text("Preview source", "Показать исходный код")}
@@ -89,7 +90,8 @@ function Preview({ file, child }: { file: Detail["files"][number]; child: boolea
         </button>)}
       </div>}
       <div className="max-h-80 overflow-auto text-xs">
-        <SourceCode path={path} content={canCompare && project ? file.existing! : file.source} />
+        {content === null ? <Notice alert>{text("File unavailable", "Файл недоступен")}</Notice> :
+          <SourceCode path={path} content={content} />}
       </div>
     </div>}
   </div>

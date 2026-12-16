@@ -1,13 +1,12 @@
 import { createHash } from "node:crypto"
 import { posix, win32 } from "node:path"
 import type { BbPluginApi } from "@get-bb/plugin-sdk"
-import type { Catalog, Detail, Entry } from "./contract"
-import { inspectWorkflow, isWorkflowName, MAX_WORKFLOW_BYTES, planWorkflow, type InspectedWorkflow } from "./core"
+import type { Catalog, Detail, ActionResult } from "./contract"
+import { inspectWorkflow, isWorkflowName, MAX_WORKFLOW_BYTES } from "./core"
+import { SyncPlan, type Pair } from "./core/sync"
 import type { WorkflowContext } from "./runner"
 
 export type Location = WorkflowContext & { hostId: string; workspace: string; root: string }
-type File = Detail["files"][number]
-type Snapshot = { definition: InspectedWorkflow; file: File; sha: string | null }
 const paths = (path: string) => win32.isAbsolute(path) && !path.startsWith("/") ? win32 : posix
 const digest = (text: string) => createHash("sha256").update(text).digest("hex")
 const errorText = (error: unknown) => error instanceof Error ? error.message : "Could not read the file"
@@ -35,15 +34,32 @@ export async function locate(bb: BbPluginApi, threadId: string): Promise<Locatio
   }
 }
 
-export class Library {
-  private readonly snapshots = new Map<string, Snapshot>()
-  private readonly failures = new Map<string, string>()
-  private readonly definitions = new Map<string, InspectedWorkflow>()
-  constructor(private readonly bb: BbPluginApi, readonly location: Location) {}
+type Direction = "pull" | "push"
+type Mode = "install" | "update" | "import" | "publish"
+const stale = "The source or project changed. Refresh and review the files again."
 
-  private projectPath(name: string) {
-    const { workspace } = this.location
-    return paths(workspace).join(workspace, ".bb", "workflows", name + ".js")
+export class Library {
+  private readonly pairs = new Map<string, Pair>()
+  private readonly identity: string
+  private readonly projectFolder: string
+  private readonly basePrefix: string
+  private plan?: SyncPlan
+  private rootExists = false
+  private libraryCount = 0
+  private projectCount = 0
+
+  constructor(private readonly bb: BbPluginApi, readonly location: Location) {
+    const { hostId, workspace, environmentId, threadId, root } = location
+    const p = paths(workspace)
+    this.projectFolder = p.join(workspace, ".bb", "workflows")
+    this.identity = JSON.stringify([hostId, workspace, environmentId, threadId, root])
+    this.basePrefix = "sync/" + digest(JSON.stringify([hostId, p.normalize(workspace), root])) + "/"
+  }
+
+  private path(name: string, library: boolean) {
+    if (!isWorkflowName(name)) throw new Error("Use a non-reserved lowercase kebab-case name.")
+    const folder = library ? this.location.root : this.projectFolder
+    return paths(folder).join(folder, name + ".js")
   }
 
   private async read(path: string, rootPath: string) {
@@ -52,96 +68,153 @@ export class Library {
     if (result.contentEncoding !== "utf8" || digest(result.content) !== result.sha256) {
       throw new Error("Only complete UTF-8 workflow files are supported.")
     }
-    return result
+    return result.content
   }
 
-  private async load(name: string, installed: boolean) {
-    const { root, workspace } = this.location
-    if (!isWorkflowName(name)) throw new Error("Use a lowercase kebab-case filename ending in .js.")
-    const src = await this.read(paths(root).join(root, name + ".js"), root)
-    const definition = inspectWorkflow(name, src.content)
-    const local = installed ? await this.read(this.projectPath(name), workspace) : null
-    const state = !local ? "missing" : local.sha256 === src.sha256 ? "ready" : "changed"
-    const file: File = { name, source: src.content, existing: local?.content ?? null, state }
-    this.snapshots.set(name, { definition, file, sha: local?.sha256 ?? null })
-    this.definitions.set(name, definition)
+  async readDraft(relative: string) {
+    const { workspace } = this.location
+    const parts = relative.replace(/^\.[\\/]/, "").split(/[\\/]/)
+    if (!relative.endsWith(".js") || parts.some(part => !part || part === "." || part === ".." || /[:\x00-\x1f]/.test(part))) {
+      throw new Error("Supply a relative .js path inside the current project folder.")
+    }
+    return this.read(paths(workspace).join(workspace, ...parts), workspace)
   }
 
-  private entry(name: string): Entry {
-    const item = this.snapshots.get(name)
-    const description = item?.definition.description ?? ""
-    const dependencies = item?.definition.dependencies ?? []
+  private async list(dir: string, exists: boolean) {
+    if (!exists) return new Set<string>()
+    const { entries } = await this.bb.sdk.hosts.directory({ hostId: this.location.hostId, path: dir })
+    return new Set(entries.filter(e => e.kind === "file" && e.name.endsWith(".js") && !e.name.startsWith("."))
+      .map(e => e.name.slice(0, -3)))
+  }
+
+  private async pair(name: string, shared: boolean, installed: boolean): Promise<Pair> {
     try {
-      if (!item) throw new Error(this.failures.get(name) ?? "Workflow not found.")
-      const plan = planWorkflow(name, this.definitions)
-      const states = plan.map(id => this.snapshots.get(id)!.file.state)
-      const state = states.includes("changed") ? "changed" : states.includes("missing") ? "missing" : "ready"
-      return { name, description, dependencies, state }
+      const { workspace, root } = this.location
+      const [source, existing, base] = await Promise.all([
+        shared ? this.read(this.path(name, true), root) : null,
+        installed ? this.read(this.path(name, false), workspace) : null,
+        this.bb.storage.kv.get<string>(this.basePrefix + name),
+      ])
+      if (source !== null && source === existing && digest(source) !== base) {
+        await this.bb.storage.kv.set(this.basePrefix + name, digest(source))
+      }
+      return { name, source, existing, base }
     } catch (error) {
-      return { name, description, dependencies, state: "invalid", error: errorText(error) }
+      return { name, source: null, existing: null, error: errorText(error) }
     }
   }
 
   async catalog(): Promise<Catalog> {
+    this.pairs.clear()
+    this.plan = undefined
     const { hostId, root, workspace } = this.location
-    this.snapshots.clear()
-    this.failures.clear()
-    this.definitions.clear()
-    const exists = await this.bb.sdk.hosts.pathsExist({ hostId, paths: [root] })
-    if (exists.existence[root] === false) return { root, workspace, items: [] }
-    const { entries } = await this.bb.sdk.hosts.directory({ hostId, path: root })
-    const names = entries.filter(e => e.kind === "file" && e.name.endsWith(".js") && !e.name.startsWith("."))
-      .map(e => e.name.slice(0, -3)).sort()
-    if (names.length > 256) throw new Error("The library contains over 256 files. Move unused workflows to a subfolder.")
+    const { existence } = await this.bb.sdk.hosts.pathsExist({ hostId, paths: [root, this.projectFolder] })
+    if ([root, this.projectFolder].some(path => typeof existence[path] !== "boolean")) {
+      throw new Error("Could not check the workflow folders on the execution machine.")
+    }
+    this.rootExists = existence[root]
+    const [library, project] = await Promise.all([
+      this.list(root, this.rootExists), this.list(this.projectFolder, existence[this.projectFolder]),
+    ])
+    const names = [...new Set([...library, ...project])].sort()
+    this.libraryCount = library.size
+    this.projectCount = project.size
+    if (library.size > 256 || project.size > 256) throw new Error("Limit each folder to 256 files. Move unused workflows to a subfolder.")
     for (let i = 0; i < names.length; i += 8) {
       const batch = names.slice(i, i + 8)
-      const files = batch.filter(isWorkflowName).map(id => this.projectPath(id))
-      const { existence } = files.length ? await this.bb.sdk.hosts.pathsExist({ hostId, paths: files }) : { existence: {} as Record<string, boolean> }
-      await Promise.all(batch.map(async name => {
-        try {
-          if (!isWorkflowName(name)) throw new Error("Use lowercase kebab-case names without reserved device names.")
-          const present = existence[this.projectPath(name)]
-          if (typeof present !== "boolean") throw new Error("Could not check the project file on this machine.")
-          await this.load(name, present)
-        } catch (error) {
-          this.failures.set(name, errorText(error))
-        }
-      }))
+      const pairs = await Promise.all(batch.map(name => this.pair(name, library.has(name), project.has(name))))
+      for (const pair of pairs) this.pairs.set(pair.name, pair)
     }
-    return { root, workspace, items: names.map(name => this.entry(name)) }
+    this.plan = new SyncPlan([...this.pairs.values()], this.identity)
+    return { root, workspace, items: this.plan.entries() }
   }
 
   detail(name: string): Detail {
-    const entry = this.entry(name)
-    if (entry.error || entry.state === "invalid") throw new Error(entry.error)
-    const { sample, inputSchema } = this.snapshots.get(name)!.definition
-    const files = planWorkflow(name, this.definitions).map(id => this.snapshots.get(id)!.file)
-    const { hostId, environmentId, threadId, workspace } = this.location
-    const revision = digest(JSON.stringify([hostId, environmentId, threadId, workspace, files]))
-    return { ...entry, sample, inputSchema, files, revision }
+    if (!this.plan) throw new Error("Refresh the catalog before selecting a workflow.")
+    return this.plan.detail(name)
+  }
+
+  private async ensureRoot() {
+    if (this.rootExists) return
+    const { hostId, root } = this.location
+    await this.bb.sdk.files.mkdir({ hostId, path: root, rootPath: paths(root).dirname(paths(root).dirname(root)), recursive: true })
+    this.rootExists = true
+  }
+
+  private async write(name: string, library: boolean, content: string, previous: string | null) {
+    const { hostId, root, workspace } = this.location
+    if (library) await this.ensureRoot()
+    const result = await this.bb.sdk.files.write({
+      hostId, rootPath: library ? root : workspace, path: this.path(name, library), content,
+      contentEncoding: "utf8", createParents: true, expectedSha256: previous === null ? null : digest(previous),
+    })
+    if (result.outcome === "conflict") {
+      throw new Error(library ? "Library file changed during publication." : "Project file changed during installation.")
+    }
+    if (result.sha256 !== digest(content)) throw new Error("Written file differs from source.")
+  }
+
+  async save(name: string, source: string): Promise<ActionResult> {
+    const old = this.pairs.get(name)
+    if (old?.error) throw new Error(old.error)
+    if (old?.source != null) throw new Error("Already in the library. Review the project copy and use publish to update it.")
+    if (old?.existing != null && old.existing !== source) throw new Error("A different project workflow has this name. Review or import it first.")
+    if (this.libraryCount >= 256) throw new Error("The library already contains 256 files.")
+    inspectWorkflow(name, source)
+    const next = new Map(this.pairs)
+    next.set(name, { name, source, existing: old?.existing ?? null })
+    const detail = new SyncPlan([...next.values()], this.identity).detail(name)
+    if (detail.pullError) throw new Error(detail.pullError)
+    await this.write(name, true, source, null)
+    return { message: "Saved " + name + " in the library", data: { written: [name], path: this.path(name, true) } }
   }
 
   async install(name: string, revision: string, overwrite: boolean) {
-    const item = this.detail(name)
-    if (item.revision !== revision) throw new Error("The source or project changed. Refresh and review the files again.")
-    if (!overwrite && item.state === "changed") throw new Error("Review changed project files and confirm replacement.")
+    return this.transfer("install", name, revision, overwrite)
+  }
+
+  async transfer(mode: Mode, name: string, revision: string, overwrite: boolean) {
+    const detail = this.detail(name)
+    if (detail.revision !== revision) throw new Error(stale)
+    const direction: Direction = mode === "import" || mode === "publish" ? "push" : "pull"
+    const push = direction === "push"
+    const error = push ? detail.pushError : detail.pullError
+    if (error) throw new Error(error)
+    const files = detail[direction].map(key => detail.files.find(f => f.name === key)!)
+    const additions = files.filter(f => (push ? f.source : f.existing) === null).length
+    if ((push ? this.libraryCount : this.projectCount) + additions > 256) {
+      throw new Error("This transfer would exceed the 256-file limit. Move unused workflows to a subfolder.")
+    }
+    if (mode === "import" && files.some(f => f.source !== null && f.state !== "ready")) {
+      throw new Error("Import cannot replace existing library files. Review differences and use publish.")
+    }
+    const risky = files.filter(f => f.state === "conflict" || f.state === (push ? "update" : "changed"))
+    if (risky.length && !overwrite) {
+      throw new Error("Review " + risky.map(f => f.name + ".js").join(", ") + " and confirm replacement of the " +
+        (push ? "library" : "project") + " copy.")
+    }
     const written: string[] = []
-    const { hostId, workspace } = this.location
-    for (const file of item.files) {
-      if (file.state === "ready") continue
+    const action = push ? "Published" : "Installed"
+    for (const file of files) {
+      const content = push ? file.existing : file.source
+      const previous = push ? file.source : file.existing
+      if (content === null) throw new Error(stale)
       try {
-        const result = await this.bb.sdk.files.write({
-          hostId, rootPath: workspace, path: this.projectPath(file.name), content: file.source,
-          contentEncoding: "utf8", createParents: true, expectedSha256: this.snapshots.get(file.name)!.sha,
-        })
-        if (result.outcome === "conflict") throw new Error("Project file changed during installation.")
-        if (result.sha256 !== digest(file.source)) throw new Error("Written file differs from source.")
+        const from = await this.read(this.path(file.name, !push), push ? this.location.workspace : this.location.root)
+        if (from !== content) throw new Error(stale)
+        if (file.state === "ready") {
+          const to = await this.read(this.path(file.name, push), push ? this.location.root : this.location.workspace)
+          if (to !== content) throw new Error(stale)
+          continue
+        }
+        await this.write(file.name, push, content, previous)
         written.push(file.name)
+        await this.bb.storage.kv.set(this.basePrefix + file.name, digest(content))
       } catch (error) {
-        const prior = written.length ? " Installed so far: " + written.join(", ") + "." : ""
+        const prior = written.length ? " " + action + " so far: " + written.join(", ") + "." : ""
         throw new Error(file.name + ".js — " + errorText(error) + prior + " Refresh before retrying.")
       }
     }
-    return { message: written.length ? "Installed " + written.join(", ") : "Already installed", data: { written } }
+    return { message: written.length ? action + " " + written.join(", ") : "Already synchronized", data: { written } }
   }
 }

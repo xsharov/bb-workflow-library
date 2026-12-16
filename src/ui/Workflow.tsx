@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react"
 import type { ActionResult, Detail, Entry, rpcContract } from "../contract"
 import { FileList, JsonInput, parseArgs } from "./Inputs"
 import { Indicator, Notice } from "./Parts"
+import { Transfers, type Transfer } from "./Transfers"
 import { focus, glyph, message, primary, quiet, text } from "./text"
 
 type Props = {
@@ -10,48 +11,51 @@ type Props = {
   entry: Entry
   workspace: string
   version: number
+  stale: boolean
   refresh: () => void
   setBusy: (busy: boolean) => void
 }
 
-type Action = "install" | "validate" | "run" | "status"
+type Action = Transfer | "validate" | "run" | "status"
 
-export function Workflow({ entry, threadId, workspace, version, refresh, setBusy }: Props) {
+export function Workflow({ entry, threadId, workspace, version, stale, refresh, setBusy }: Props) {
   const rpc = useRpc<typeof rpcContract>()
   const api = useRef(rpc)
   api.current = rpc
-  const [detail, setDetail] = useState<Detail>()
+  const key = JSON.stringify([threadId, workspace, version, entry.name, entry.state, entry.version])
+  const [snapshot, setSnapshot] = useState<{ key: string; value: Detail }>()
+  const detail = snapshot?.key === key ? snapshot.value : undefined
   const [action, setAction] = useState<Action>()
   const [issue, setIssue] = useState("")
   const [result, setResult] = useState<ActionResult>()
   const [runId, setRunId] = useState("")
-  const [confirmed, setConfirmed] = useState(false)
   const [args, setArgs] = useState<string>()
   const locked = useRef(false)
   const item = detail ?? entry
-  const changed = detail?.files.filter(file => file.state === "changed") ?? []
   const ready = detail?.state === "ready"
+  const canRun = ready || !!(detail && (detail.state === "missing" || detail.state === "update")
+    && !detail.pullError && detail.pull.length && detail.files.every(file =>
+      !detail.pull.includes(file.name) || ["ready", "update", "missing"].includes(file.state)))
+  const disabled = !!action || stale
   const sample = JSON.stringify(detail ? detail.sample : {}, null, 2)
   const rawArgs = args ?? sample
   const parsed = parseArgs(rawArgs)
 
   useEffect(() => {
     let active = true
-    setDetail(undefined)
+    setSnapshot(undefined)
     setIssue("")
-    setConfirmed(false)
     if (entry.state === "invalid") return
     api.current.call("detail", { threadId, name: entry.name }).then(value => {
-      if (active) setDetail(value)
+      if (active) setSnapshot({ key, value })
     }).catch(reason => {
       if (active) setIssue(message(reason))
     })
     return () => { active = false }
-  }, [threadId, entry.name, entry.state, version])
+  }, [threadId, entry.name, entry.state, key])
 
-  async function perform(kind: Action) {
-    if (locked.current || !detail || (kind === "run" && parsed.value === undefined)) return
-    if (kind === "install" && changed.length && !confirmed) return
+  async function perform(kind: Action, overwrite = false) {
+    if (locked.current || disabled || !detail || (kind === "run" && (!canRun || parsed.value === undefined))) return
     const request = { name: entry.name, threadId, revision: detail.revision }
     locked.current = true
     setAction(kind)
@@ -59,17 +63,17 @@ export function Workflow({ entry, threadId, workspace, version, refresh, setBusy
     setIssue("")
     setResult(undefined)
     try {
-      const output = kind === "install" ? await rpc.call("install", { ...request, overwrite: confirmed }) :
-        kind === "validate" ? await rpc.call("validate", request) :
+      const output = kind === "validate" ? await rpc.call("validate", request) :
         kind === "run" ? await rpc.call("run", { ...request, args: parsed.value! }) :
-        await rpc.call("status", { threadId, runId })
+        kind === "status" ? await rpc.call("status", { threadId, runId }) :
+        kind === "import" ? await rpc.call("import", request) :
+        await rpc.call(kind, { ...request, overwrite })
       if (kind === "run") setRunId(output.runId ?? "")
       setResult(output)
-      if (kind === "install") refresh()
+      if (kind !== "validate" && kind !== "status" && (kind !== "run" || !ready)) refresh()
     } catch (reason) {
       setIssue(message(reason))
     } finally {
-      setConfirmed(false)
       setBusy(false)
       setAction(undefined)
       locked.current = false
@@ -92,37 +96,28 @@ export function Workflow({ entry, threadId, workspace, version, refresh, setBusy
     {!detail && !issue && !item.error && <Notice>{text("Inspecting files…", "Сверяем файлы…")}</Notice>}
     {detail && detail.state !== "invalid" && <>
       <FileList detail={detail} />
-      {ready && <JsonInput sample={sample} schema={detail.inputSchema} value={rawArgs} onChange={setArgs}
-        disabled={!!action} error={parsed.error} />}
-      {!!changed.length && <div className="space-y-2 rounded-lg border border-border bg-muted/40 p-3">
-        <p className="text-sm font-medium">{text("These files differ in this project", "В проекте отличаются файлы")}</p>
-        <p className="font-mono text-xs [overflow-wrap:anywhere]">{changed.map(file => file.name + ".js").join(", ")}</p>
-        <label className="flex cursor-pointer items-start gap-2">
-          <input type="checkbox" checked={confirmed} disabled={!!action} onChange={event => setConfirmed(event.target.checked)}
-            className="mt-0.5 size-4 shrink-0 accent-primary" />
-          <span>{text("Replace the project copies with the library versions.", "Заменить копии в проекте версиями из библиотеки.")}</span>
-        </label>
-      </div>}
-      <div className="flex flex-wrap items-center justify-end gap-2">
-        {ready ? <>
-          <button type="button" className={quiet} disabled={!!action} onClick={() => void perform("validate")}>
+      {!ready && !stale && <Transfers key={detail.revision} detail={detail} disabled={disabled} submit={perform} />}
+      {canRun && <>
+        <JsonInput sample={sample} schema={detail.inputSchema} value={rawArgs} onChange={setArgs}
+          disabled={!!action} error={parsed.error} />
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          {ready && <button type="button" className={quiet} disabled={disabled} onClick={() => void perform("validate")}>
             <Icon name="Check" className={glyph} aria-hidden />
             {text("Validate", "Проверить")}
-          </button>
-          <button type="button" className={primary} disabled={!!action || parsed.value === undefined} onClick={() => void perform("run")}>
+          </button>}
+          <button type="button" className={primary} disabled={disabled || parsed.value === undefined} onClick={() => void perform("run")}>
             <Icon name="Play" className={glyph} aria-hidden />
-            {text("Run", "Запустить")}
+            {ready ? text("Run", "Запустить") : detail.state === "missing"
+              ? text("Install and run", "Установить и запустить") : text("Update and run", "Обновить и запустить")}
           </button>
-        </> : <button type="button" className={primary} disabled={!!action || (!!changed.length && !confirmed)}
-          onClick={() => void perform("install")}>
-          <Icon name="Download" className={glyph} aria-hidden />
-          {changed.length ? text("Update project", "Обновить в проекте") : text("Install in project", "Установить в проект")}
-        </button>}
-      </div>
+        </div>
+      </>}
     </>}
     {action && <div role="status" className="flex items-center gap-2 text-sm text-muted-foreground">
       <Icon name="Loader" className={`${glyph} animate-spin`} aria-hidden />
       {{ install: text("Installing…", "Устанавливаем…"), validate: text("Validating…", "Проверяем…"),
+        update: text("Updating project…", "Обновляем проект…"), import: text("Importing…", "Импортируем…"),
+        publish: text("Publishing to library…", "Публикуем в библиотеке…"),
         run: text("Starting workflow…", "Запускаем сценарий…"), status: text("Checking run…", "Получаем статус…") }[action]}
     </div>}
     {issue && <div className="rounded-lg border border-destructive/40 p-3 text-destructive" role="alert">
@@ -135,7 +130,7 @@ export function Workflow({ entry, threadId, workspace, version, refresh, setBusy
       {result && <p role="status" className="whitespace-pre-wrap [overflow-wrap:anywhere]">{result.message}</p>}
       {runId && <div className="flex flex-wrap items-center justify-between gap-2">
         <code className="text-xs text-muted-foreground [overflow-wrap:anywhere]">{runId}</code>
-        <button type="button" className={quiet} disabled={!!action || !detail} onClick={() => void perform("status")}>
+        <button type="button" className={quiet} disabled={disabled || !detail} onClick={() => void perform("status")}>
           {text("Check status", "Статус запуска")}
         </button>
       </div>}

@@ -13,9 +13,12 @@ export function Notice({ children, alert = false }: { children: ReactNode; alert
 
 export function Indicator({ state, compact }: { state: Entry["state"]; compact?: boolean }) {
   const [icon, label, style] = {
-    missing: ["Download", text("Not installed", "Не установлен"), "text-muted-foreground"],
-    ready: ["CheckCircle", text("Installed", "Установлен"), "text-primary"],
-    changed: ["GitCompare", text("Files differ", "Есть отличия"), "text-foreground"],
+    missing: ["Download", text("Library only", "В библиотеке"), "text-muted-foreground"],
+    ready: ["CheckCircle", text("In sync", "Синхронизирован"), "text-emerald-700 dark:text-emerald-400"],
+    changed: ["Pencil", text("Project edits", "Правки в проекте"), "text-amber-700 dark:text-amber-400"],
+    update: ["ArrowDownCircle", text("Update available", "Есть обновление"), "text-blue-700 dark:text-blue-400"],
+    local: ["FilePlus", text("Project only", "Только в проекте"), "text-violet-700 dark:text-violet-400"],
+    conflict: ["GitCompare", text("Conflict", "Конфликт"), "text-destructive"],
     invalid: ["AlertTriangle", text("Invalid", "Ошибка"), "text-destructive"],
   }[state]
   return <span title={label} className={`inline-flex shrink-0 items-center gap-1 text-xs ${style}`}>

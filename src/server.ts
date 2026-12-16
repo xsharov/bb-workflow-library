@@ -1,11 +1,16 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk"
-import { rpcContract, type ActionResult } from "./contract"
+import { z } from "zod"
+import { rpcContract, type ActionResult, type Detail } from "./contract"
 import { Library, locate } from "./library"
 import { invokeWorkflow } from "./runner"
+import { registerCli } from "./cli"
 
 type Selection = { threadId: string; name: string }
 type Checked = Selection & { revision: string }
 type Input = Record<string, unknown>
+type Draft = Selection & ({ source: string } | { file: string })
+
+const stale = "The library or workspace changed. Refresh and review the files again."
 
 export function createService(bb: BbPluginApi) {
   const active = new Set<string>()
@@ -21,38 +26,90 @@ export function createService(bb: BbPluginApi) {
     return { library, catalog }
   }
 
-  async function installed(input: Checked) {
+  async function current(input: Checked) {
     const { library } = await load(input.threadId)
     const item = library.detail(input.name)
-    if (item.state !== "ready" || item.revision !== input.revision) {
-      throw new Error("Refresh the library and install the reviewed version in the project first.")
-    }
-    return { location: library.location, item }
+    if (item.revision !== input.revision) throw new Error(stale)
+    return { library, item }
   }
 
-  async function validate(input: Checked) {
-    const { location, item } = await installed(input)
+  async function prepare(library: Library, item: Detail) {
+    if (item.state === "ready") return { library, item }
+    if (item.state !== "missing" && item.state !== "update") {
+      throw new Error("Review local edits or missing dependencies before starting a workflow. No files were replaced.")
+    }
+    await library.install(item.name, item.revision, false)
+    const next = (await load(library.location.threadId)).library
+    const ready = next.detail(item.name)
+    if (ready.state !== "ready" || next.location.environmentId !== library.location.environmentId ||
+        next.location.hostId !== library.location.hostId || next.location.workspace !== library.location.workspace ||
+        ready.files.length !== item.files.length || ready.files.some((file, i) =>
+          file.name !== item.files[i].name || file.source !== item.files[i].source)) throw new Error(stale)
+    return { library: next, item: ready }
+  }
+
+  async function verify(library: Library, item: Detail, signal?: AbortSignal) {
+    if (item.state !== "ready") throw new Error("Install or synchronize the workflow before validating it.")
     const results: Input[] = []
     for (const file of item.files) {
-      const result = await invokeWorkflow(location, "validate", file.name)
-      if (result.valid === false) throw new Error("Validation failed for " + file.name)
+      signal?.throwIfAborted()
+      const result = await invokeWorkflow(library.location, "validate", file.name)
+      if (result.valid !== true) throw new Error("Validation failed for " + file.name)
       results.push(result)
     }
     return { message: "Validated " + item.files.map(f => f.name).join(", "), data: { results } }
   }
 
+  function saveDraft(input: Draft, install: boolean, signal?: AbortSignal): Promise<ActionResult> {
+    return exclusive(input.threadId, async () => {
+      const { library } = await load(input.threadId)
+      const source = "source" in input ? input.source : await library.readDraft(input.file)
+      signal?.throwIfAborted()
+      const saved = await library.save(input.name, source)
+      if (!install) return saved
+      try {
+        signal?.throwIfAborted()
+        await library.catalog()
+        const item = library.detail(input.name)
+        if (item.files.at(-1)?.source !== source) throw new Error(stale)
+        const ready = await prepare(library, item)
+        await verify(ready.library, ready.item, signal)
+        return { message: saved.message + ", installed and validated. No run started.",
+          data: { ...saved.data, projectFiles: ready.item.pull, validated: true } }
+      } catch (error) {
+        throw new Error(saved.message + ". Setup incomplete. Check project state before retrying. " +
+          (error instanceof Error ? error.message : "Validation failed."))
+      }
+    })
+  }
+
+  function transfer(mode: "install" | "update" | "publish" | "import") {
+    return (input: Checked & { overwrite?: boolean }) => exclusive(input.threadId, async () => {
+      const { library } = await current(input)
+      return library.transfer(mode, input.name, input.revision, input.overwrite === true)
+    })
+  }
+
   return {
     catalog: async ({ threadId }: { threadId: string }) => (await load(threadId)).catalog,
     detail: async ({ threadId, name }: Selection) => (await load(threadId)).library.detail(name),
-    install: (input: Checked & { overwrite: boolean }) => exclusive(input.threadId, async () => {
-      const { library } = await load(input.threadId)
-      return library.install(input.name, input.revision, input.overwrite)
+    save: (input: Selection & { source: string }) => saveDraft(input, false),
+    saveDraft,
+    install: transfer("install"),
+    update: transfer("update"),
+    import: transfer("import"),
+    publish: transfer("publish"),
+    validate: (input: Checked) => exclusive(input.threadId, async () => {
+      const { library, item } = await current(input)
+      return verify(library, item)
     }),
-    validate: (input: Checked) => exclusive(input.threadId, () => validate(input)),
     run: (input: Checked & { args: unknown }): Promise<ActionResult> => exclusive(input.threadId, async () => {
-      await validate(input)
-      const { location } = await installed(input)
-      const data = await invokeWorkflow(location, "run", input.name, input.args)
+      if (Buffer.byteLength(JSON.stringify(input.args), "utf8") > 16384) throw new Error("Arguments exceed 16 KiB.")
+      const { library, item } = await current(input)
+      const ready = await prepare(library, item)
+      await verify(ready.library, ready.item)
+      const confirmed = await current({ ...input, revision: ready.item.revision })
+      const data = await invokeWorkflow(confirmed.library.location, "run", input.name, input.args)
       return { message: "Started " + input.name, runId: String(data.runId), data }
     }),
     status: async ({ threadId, runId }: { threadId: string; runId: string }) => {
@@ -63,50 +120,28 @@ export function createService(bb: BbPluginApi) {
 }
 
 export default function plugin(bb: BbPluginApi) {
-  const service = createService(bb)
+  const { saveDraft, ...service } = createService(bb)
   bb.rpc.register(rpcContract, service)
-  const commands = [
-      { name: "list", summary: "Show workflows and project state", usage: "bb workflow-library list" },
-      { name: "show", summary: "Preview files, dependencies and arguments", usage: "bb workflow-library show <name>" },
-      { name: "install", summary: "Copy a workflow and its dependencies", usage: "bb workflow-library install <name> [--replace <reviewed-revision>]" },
-      { name: "validate", summary: "Validate installed files using BB", usage: "bb workflow-library validate <name>" },
-      { name: "run", summary: "Validate and start an installed workflow", usage: "bb workflow-library run <name> [--args <json>]" },
-      { name: "status", summary: "Inspect this thread’s run", usage: "bb workflow-library status <run-id>" },
-  ]
-  bb.cli.register({
-    name: "workflow-library",
-    summary: "Use the personal workflow library on this thread’s machine",
-    commands,
-    rendersHelp: true,
-    async run(argv, { threadId }) {
-      try {
-        if (!argv.length || argv.includes("--help") || argv.includes("-h")) {
-          const help = commands.filter(c => !argv[0] || argv[0].startsWith("-") || c.name === argv[0])
-          return { exitCode: 0, stdout: help.map(c => c.usage + "  —  " + c.summary).join("\n") + "\n" }
-        }
-        if (!threadId) throw new Error("Run this command inside a BB project thread.")
-        const args = argv.filter(t => t !== "--json")
-        const [action, name, flag, value] = args
-        const done = (payload: unknown) => ({ exitCode: 0, stdout: JSON.stringify(payload) + "\n" })
-        if (action === "list" && args.length === 1) return done(await service.catalog({ threadId }))
-        if (action === "status" && args.length === 2) return done(await service.status({ threadId, runId: name }))
-        if (!name || ![2, 4].includes(args.length)) throw new Error("See bb workflow-library --help for the available commands.")
-        const detail = await service.detail({ threadId, name })
-        const target = { threadId, name, revision: detail.revision }
-        if (action === "show" && !flag) return done(detail)
-        if (action === "install" && (!flag || flag === "--replace")) {
-          if (flag && value !== target.revision) throw new Error("Run show again and review the current revision.")
-          return done(await service.install({ ...target, overwrite: !!flag }))
-        }
-        if (action === "validate" && !flag) return done(await service.validate(target))
-        if (action === "run" && (!flag || flag === "--args")) {
-          const parsed = JSON.parse(value ?? "{}")
-          return done(await service.run({ ...target, args: parsed }))
-        }
-        throw new Error("See bb workflow-library --help for the available commands.")
-      } catch (error) {
-        return { exitCode: 1, stderr: (error instanceof Error ? error.message : "Workflow Library failed.") + "\n" }
-      }
+  registerCli(bb, { ...service, saveDraft })
+  bb.agents.registerTool({
+    name: "workflow_library_save",
+    description: "Create a NEW reusable BB JavaScript workflow on this thread’s machine. Save it in the personal library, install dependencies in the current workspace and validate without running. Never overwrites edits. Use only for requested reusable workflows, with no secrets.",
+    parameters: {
+      type: "object", additionalProperties: false, required: ["name", "source"],
+      properties: {
+        name: { type: "string", description: "Lowercase kebab-case name matching meta.name, without .js" },
+        source: { type: "string", description: "Complete native BB workflow JavaScript with literal exported meta" },
+      },
+    },
+    presentation: { label: { pending: "Saving workflow", completed: "Workflow Library" } },
+    async execute(input, { threadId, signal }) {
+      const { name, source } = z.object({ name: z.string().min(1).max(64), source: z.string().min(1).max(524288) }).strict().parse(input)
+      const result = await saveDraft({ name, source, threadId }, true, signal)
+      return JSON.stringify(result)
     },
   })
+  bb.agents.configure(({ host, environment }) => host && environment?.path ? {
+    tools: ["workflow_library_save"], skills: ["workflow-library"],
+    instructions: "For reusable BB workflow creation, use workflow_library_save and the workflow-library skill. For existing library workflows use bb workflow-library. Respect project-only requests and never start a run solely because creation was requested.",
+  } : { tools: [], skills: [] })
 }

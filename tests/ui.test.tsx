@@ -84,11 +84,11 @@ describe("Workflow Library", () => {
     expect(slot.inspection.rpcCalls.some(call => call.method === "run")).toBe(false)
   })
 
-  it("passes only object arguments and checks the requested run in the same thread", async () => {
+  it("rejects malformed JSON and checks the requested run in the same thread", async () => {
     const slot = await tab(fake())
     const run = await slot.findByText("Run")
     const editor = slot.getByRole("textbox")
-    fireEvent.change(editor, { target: { value: "[]" } })
+    fireEvent.change(editor, { target: { value: "[" } })
     expect(run.hasAttribute("disabled")).toBe(true)
     fireEvent.change(editor, { target: { value: '{"topic":"draft"}' } })
     fireEvent.click(slot.getByText("Validate"))
@@ -101,6 +101,15 @@ describe("Workflow Library", () => {
       { method: "run", input: { name, threadId, revision, args: { topic: "draft" } } },
       { method: "status", input: { threadId, runId: "wfr_42" } },
     ])
+  })
+
+  it.each(["false", "null", "0", "[]", '"abc"'])("accepts native JSON input %s", async raw => {
+    const slot = await tab(fake())
+    const run = await slot.findByText("Run")
+    fireEvent.change(slot.getByRole("textbox"), { target: { value: raw } })
+    fireEvent.click(run)
+    await slot.findByText("Check status")
+    expect(slot.inspection.rpcCalls.at(-1)?.input).toEqual({ name, threadId, revision, args: JSON.parse(raw) })
   })
 
   it("displays RPC failures and never retries a launch implicitly", async () => {

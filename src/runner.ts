@@ -75,12 +75,12 @@ export async function invokeWorkflow(
   context: WorkflowContext,
   action: Action,
   nameOrId: string,
-  args: JsonObject = {},
+  args: unknown = {},
 ): Promise<JsonObject> {
   if (action !== "run" && action !== "validate" && action !== "status") throw new Error("Unknown workflow action.")
   if (typeof nameOrId !== "string" || !(action === "status" ? runId : workflowName).test(nameOrId)) throw new Error("Invalid workflow name or run ID.")
-  if (!isObject(args)) throw new Error("Workflow arguments must be a JSON object.")
   const input = action === "run" ? JSON.stringify(args) : ""
+  if (input === undefined) throw new Error("Workflow arguments must be JSON.")
   if (Buffer.byteLength(input, "utf8") > 16 * 1024) throw new Error("Workflow arguments exceed the BB CLI limit of 16 KiB.")
   const env = cliEnvironment(context)
   const { file, prefix } = await launcher(context.dataDir, env)

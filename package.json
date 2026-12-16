@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-workflow-library",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "A personal library of native BB workflows across projects and machines.",
   "keywords": ["bb-plugin", "workflows", "automation"],
   "bbMarketplace": { "category": "tasks-and-workflows" },

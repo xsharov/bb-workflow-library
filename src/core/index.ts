@@ -7,7 +7,7 @@ export interface InspectedWorkflow {
   name: string
   description: string
   inputSchema: Record<string, unknown>
-  sample: Record<string, unknown>
+  sample: unknown
   phases: Array<{ title: string; detail?: string }>
   dependencies: string[]
   hasInlineChild?: boolean

@@ -15,7 +15,7 @@ const file = z.object({
   state: z.enum(["missing", "ready", "changed"])
 })
 const detail = entry.extend({
-  files: z.array(file), revision: z.string(), sample: data, inputSchema: data
+  files: z.array(file), revision: z.string(), sample: z.unknown(), inputSchema: data
 })
 const checked = target.extend({ revision: z.string().length(64) })
 const result = z.object({ message: z.string(), runId: z.string().optional(), data })
@@ -31,6 +31,6 @@ export const rpcContract = defineRpcContract({
   detail: { input: target, output: detail },
   install: { input: checked.extend({ overwrite: z.boolean() }), output: result },
   validate: { input: checked, output: result },
-  run: { input: checked.extend({ args: data }), output: result },
+  run: { input: checked.extend({ args: z.json() }), output: result },
   status: { input: thread.extend({ runId: z.string().min(1).max(160) }), output: result }
 })

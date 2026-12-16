@@ -4,12 +4,11 @@ import type { Detail } from "../contract"
 import { Indicator } from "./Parts"
 import { focus, glyph, text } from "./text"
 
-export function parseArgs(raw: string): { value?: Record<string, unknown>; error?: string } {
+type Json = string | number | boolean | null | Json[] | { [key: string]: Json }
+
+export function parseArgs(raw: string): { value?: Json; error?: string } {
   try {
     const value = JSON.parse(raw)
-    if (!value || Array.isArray(value) || typeof value !== "object") {
-      return { error: text("Use a JSON object, for example {}.", "Введите объект JSON, например {}.") }
-    }
     if (new TextEncoder().encode(JSON.stringify(value)).length > 16384) {
       return { error: text("Keep arguments under 16 KiB.", "Размер параметров не должен превышать 16 КиБ.") }
     }

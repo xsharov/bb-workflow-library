@@ -59,7 +59,6 @@ function example(value: unknown): unknown {
   return ""
 }
 
-export function sampleInput(input: Fields): Fields {
-  const result = example(input)
-  return isObject(result) ? result : {}
+export function sampleInput(input: Fields): unknown {
+  return Object.keys(input).length ? example(input) : {}
 }

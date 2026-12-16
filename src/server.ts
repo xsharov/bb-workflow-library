@@ -49,7 +49,7 @@ export function createService(bb: BbPluginApi) {
       return library.install(input.name, input.revision, input.overwrite)
     }),
     validate: (input: Checked) => exclusive(input.threadId, () => validate(input)),
-    run: (input: Checked & { args: Input }): Promise<ActionResult> => exclusive(input.threadId, async () => {
+    run: (input: Checked & { args: unknown }): Promise<ActionResult> => exclusive(input.threadId, async () => {
       await validate(input)
       const { location } = await installed(input)
       const data = await invokeWorkflow(location, "run", input.name, input.args)
@@ -65,19 +65,25 @@ export function createService(bb: BbPluginApi) {
 export default function plugin(bb: BbPluginApi) {
   const service = createService(bb)
   bb.rpc.register(rpcContract, service)
-  bb.cli.register({
-    name: "workflow-library",
-    summary: "Use the personal workflow library on this thread’s machine",
-    commands: [
+  const commands = [
       { name: "list", summary: "Show workflows and project state", usage: "bb workflow-library list" },
       { name: "show", summary: "Preview files, dependencies and arguments", usage: "bb workflow-library show <name>" },
       { name: "install", summary: "Copy a workflow and its dependencies", usage: "bb workflow-library install <name> [--replace <reviewed-revision>]" },
       { name: "validate", summary: "Validate installed files using BB", usage: "bb workflow-library validate <name>" },
       { name: "run", summary: "Validate and start an installed workflow", usage: "bb workflow-library run <name> [--args <json>]" },
       { name: "status", summary: "Inspect this thread’s run", usage: "bb workflow-library status <run-id>" },
-    ],
+  ]
+  bb.cli.register({
+    name: "workflow-library",
+    summary: "Use the personal workflow library on this thread’s machine",
+    commands,
+    rendersHelp: true,
     async run(argv, { threadId }) {
       try {
+        if (!argv.length || argv.includes("--help") || argv.includes("-h")) {
+          const help = commands.filter(c => !argv[0] || argv[0].startsWith("-") || c.name === argv[0])
+          return { exitCode: 0, stdout: help.map(c => c.usage + "  —  " + c.summary).join("\n") + "\n" }
+        }
         if (!threadId) throw new Error("Run this command inside a BB project thread.")
         const args = argv.filter(t => t !== "--json")
         const [action, name, flag, value] = args
@@ -95,7 +101,6 @@ export default function plugin(bb: BbPluginApi) {
         if (action === "validate" && !flag) return done(await service.validate(target))
         if (action === "run" && (!flag || flag === "--args")) {
           const parsed = JSON.parse(value ?? "{}")
-          if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("Supply a JSON object.")
           return done(await service.run({ ...target, args: parsed }))
         }
         throw new Error("See bb workflow-library --help for the available commands.")

@@ -31,7 +31,7 @@ export function Workflow({ entry, threadId, workspace, version, refresh, setBusy
   const item = detail ?? entry
   const changed = detail?.files.filter(file => file.state === "changed") ?? []
   const ready = detail?.state === "ready"
-  const sample = JSON.stringify(detail?.sample ?? {}, null, 2)
+  const sample = JSON.stringify(detail ? detail.sample : {}, null, 2)
   const rawArgs = args ?? sample
   const parsed = parseArgs(rawArgs)
 
@@ -50,7 +50,7 @@ export function Workflow({ entry, threadId, workspace, version, refresh, setBusy
   }, [threadId, entry.name, entry.state, version])
 
   async function perform(kind: Action) {
-    if (locked.current || !detail || (kind === "run" && !parsed.value)) return
+    if (locked.current || !detail || (kind === "run" && parsed.value === undefined)) return
     if (kind === "install" && changed.length && !confirmed) return
     const request = { name: entry.name, threadId, revision: detail.revision }
     locked.current = true
@@ -109,7 +109,7 @@ export function Workflow({ entry, threadId, workspace, version, refresh, setBusy
             <Icon name="Check" className={glyph} aria-hidden />
             {text("Validate", "Проверить")}
           </button>
-          <button type="button" className={primary} disabled={!!action || !parsed.value} onClick={() => void perform("run")}>
+          <button type="button" className={primary} disabled={!!action || parsed.value === undefined} onClick={() => void perform("run")}>
             <Icon name="Play" className={glyph} aria-hidden />
             {text("Run", "Запустить")}
           </button>

@@ -1,0 +1,40 @@
+{
+  "name": "bb-plugin-workflow-library",
+  "version": "0.1.0",
+  "description": "A personal library of native BB workflows across projects and machines.",
+  "keywords": ["bb-plugin", "workflows", "automation"],
+  "bbMarketplace": { "category": "tasks-and-workflows" },
+  "type": "module",
+  "repository": { "type": "git", "url": "git+https://github.com/xsharov/bb-workflow-library.git" },
+  "engines": { "bb": ">=0.52", "bbPluginSdk": ">=0.6.255" },
+  "bb": {
+    "name": "Workflow Library",
+    "description": "Browse, install, validate and run native workflows in a project thread.",
+    "branding": { "icon": "Library" },
+    "server": "./src/server.ts",
+    "app": "./src/app.tsx",
+    "skills": ["skills"]
+  },
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "build": "bb plugin build ."
+  },
+  "dependencies": {
+    "acorn": "8.15.0",
+    "zod": "4.3.0"
+  },
+  "devDependencies": {
+    "@get-bb/plugin-sdk": "0.6.255",
+    "@testing-library/react": "16.3.2",
+    "@types/node": "^22.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "jsdom": "26.1.0",
+    "react": "19.2.8",
+    "react-dom": "19.2.8",
+    "typescript": "^5.7.0",
+    "vite": "8.0.13",
+    "vitest": "4.1.9"
+  }
+}
